@@ -1503,16 +1503,20 @@ impl<'a> SinceHead<'a> {
         })
     }
 
-    /// How `path` changed since the commit; `None` when it didn't, or can't be told.
-    async fn changes(&mut self, path: &str) -> Option<&git::Changes> {
+    /// How `path` changed since the commit; `None` when it didn't.
+    async fn changes(&mut self, path: &str) -> Result<Option<&git::Changes>, ApiError> {
         if !self.unlike.contains(path) {
-            return None;
+            return Ok(None);
         }
         if !self.files.contains_key(path) {
             let found = git::changes_since(self.root, self.head, path).await;
             self.files.insert(path.to_owned(), found);
         }
-        self.files.get(path)?.as_ref()
+        self.files
+            .get(path)
+            .and_then(Option::as_ref)
+            .map(Some)
+            .ok_or_else(unverified_lines)
     }
 }
 
@@ -1531,7 +1535,7 @@ async fn placed_here(
         if t.side != Side::Additions {
             continue;
         }
-        let (Some(line), Some(changed)) = (t.line, since.changes(&t.path).await) else {
+        let (Some(line), Ok(Some(changed))) = (t.line, since.changes(&t.path).await) else {
             continue;
         };
         let start = t.start_line.map(|l| git::follow_line(l, changed));
@@ -1547,24 +1551,35 @@ async fn placed_here(
     threads
 }
 
+fn unverified_lines() -> ApiError {
+    ApiError::Shape(
+        "Couldn't check your comment lines against the pull request. Fetch or refresh the review and try again."
+            .into(),
+    )
+}
+
+fn on_added_line(comment: &ReviewComment) -> bool {
+    comment.reply_to.is_none() && comment.side == Side::Additions && comment.line.is_some()
+}
+
 /// The comments at their lines in the pull request's newest commit, as GitHub numbers them. One
-/// on a line of this checkout's own (an edit not pushed) isn't on GitHub: it goes on the file,
-/// naming its line here, and is listed with the ids returned.
+/// on a line of this checkout's own (an edit not pushed) goes on the file, naming its line here.
+/// If the comparison fails, the drafts stay local until nit can check their lines.
 async fn placed_there(
     root: &Path,
     number: u64,
     head: &str,
     mut review: Review,
-) -> (Review, Vec<String>) {
+) -> Result<(Review, Vec<String>), ApiError> {
     let mut on_file = Vec::new();
-    let Some(mut since) = SinceHead::of(root, number, head).await else {
-        return (review, on_file);
-    };
+    let mut since = SinceHead::of(root, number, head)
+        .await
+        .ok_or_else(unverified_lines)?;
     for d in &mut review.comments {
-        if d.reply_to.is_some() || d.side != Side::Additions {
+        if !on_added_line(d) {
             continue;
         }
-        let (Some(line), Some(changed)) = (d.line, since.changes(&d.path).await) else {
+        let (Some(line), Some(changed)) = (d.line, since.changes(&d.path).await?) else {
             continue;
         };
         let start = d.start_line.map(|l| git::line_before(l, changed));
@@ -1581,7 +1596,7 @@ async fn placed_there(
             on_file.push(d.id.clone());
         }
     }
-    (review, on_file)
+    Ok((review, on_file))
 }
 
 /// A line GitHub can't place in the pull request's diff, as opposed to a network or permission error.
@@ -1962,12 +1977,19 @@ impl GitHub {
 
     /// `review`'s comments at their lines on the pull request as it is now: its newest commit is
     /// asked for, since it may have moved since this review connected.
-    async fn placed_there(&self, c: &Ctx, review: Review) -> (Review, Vec<String>) {
+    async fn placed_there(
+        &self,
+        c: &Ctx,
+        review: Review,
+    ) -> Result<(Review, Vec<String>), ApiError> {
+        if !review.comments.iter().any(on_added_line) {
+            return Ok((review, Vec::new()));
+        }
         let (owner, name, number) = (&c.repo.owner, &c.repo.name, c.pr.number);
-        let head = pull_request(&c.api, owner, name, number)
+        let (_, _, pr) = pull_request(&c.api, owner, name, number)
             .await
-            .map_or_else(|_| c.pr.head_sha.clone(), |(_, _, pr)| pr.head_sha);
-        placed_there(&self.0.root, number, &head, review).await
+            .map_err(|_| unverified_lines())?;
+        placed_there(&self.0.root, number, &pr.head_sha, review).await
     }
 
     /// Signs in, finds the PR and loads its threads while the page loads.
@@ -2087,7 +2109,10 @@ impl GitHub {
             summary: summary.to_owned(),
             comments: drafts.iter().map(comment_of).collect(),
         };
-        let (review, on_file) = self.placed_there(&c, review).await;
+        let (review, on_file) = self
+            .placed_there(&c, review)
+            .await
+            .map_err(|e| e.to_string())?;
         let result = post(&c, &review, single).await.map_err(|e| e.to_string());
         self.forget_state().await;
         let result = with_file_comments(result?, &on_file);
@@ -2160,7 +2185,7 @@ impl Forge for GitHub {
         review: Review,
     ) -> Result<nit_providers::PostResult, ForgeError> {
         let c = self.connect().await.map_err(ForgeError::Other)?;
-        let (review, on_file) = self.placed_there(&c, review).await;
+        let (review, on_file) = self.placed_there(&c, review).await?;
         let result = post(&c, &review, false).await.map_err(ForgeError::from);
         self.forget_state().await;
         result.map(|r| with_file_comments(r, &on_file))
@@ -2323,6 +2348,41 @@ mod tests {
                 head_sha: "abc".into(),
             },
         }
+    }
+
+    #[tokio::test]
+    async fn a_missing_pull_request_head_keeps_inline_comments_local() {
+        let dir = git::tests::repo();
+        let (api, seen) = github(vec![(
+            "headRefOid",
+            200,
+            json!({"data": {
+                "viewer": {"login": "me"},
+                "repository": {"pullRequest": {
+                    "id": "PR_1", "number": 7, "title": "t", "state": "OPEN",
+                    "url": "https://github.com/o/r/pull/7",
+                    "headRefOid": "1111111111111111111111111111111111111111"
+                }}
+            }}),
+        )])
+        .await;
+        let c = ctx(api);
+        let forge = GitHub::new(dir.path(), "main", Some(c.pr.number));
+        *forge.0.ctx.lock().await = Some((0, Instant::now(), "main".into(), Ok(c)));
+        let draft = serde_json::from_value(json!({
+            "id": "draft", "path": "a.txt", "side": "additions", "start": 1, "end": 1,
+            "body": "Check this line", "anchor": ["one"]
+        }))
+        .unwrap();
+        let err = forge
+            .post_review(&[draft], "COMMENT", "", true)
+            .await
+            .err()
+            .expect("the inline comment should stay local");
+        assert!(err.contains("Couldn't check your comment lines"));
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("headRefOid"));
     }
 
     fn run(name: &str, status: &str, conclusion: Option<&str>, annotations: &Value) -> Value {
